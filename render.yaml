@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: private-animated-sticker-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      # Optional profile settings (see README). BOT_MENU=0 hides the command Menu button.
+      - key: BOT_MENU
+        value: "0"
+      - key: BOT_NAME
+        value: FSticker
