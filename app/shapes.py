@@ -222,27 +222,36 @@ def mask_expression(base):
 
 
 def build_video_filter(value, window=None):
-    """ffmpeg -vf chain: cut the clip into the shape and output a transparent yuva420p frame."""
+    """Filter for ffmpeg that cuts the clip into the shape and outputs transparent yuva420p.
+
+    Returns either a plain -vf chain (shapes without a cut-out) or a -filter_complex graph
+    that ends in the [out] label (check with is_complex()). The mask is computed on a single
+    frame and then repeated, so the expensive per-pixel maths runs once, not once per frame.
+    """
     base, mode = normalize(value) or ("square", "fit")
     _, w, h = SHAPES[base]
     mask = mask_expression(base)
-    geq = (f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='min(alpha(X,Y),{mask})'" if mask else None)
     if window is not None:  # hand-picked area: pan (fx, fy in 0..1) and zoom into the clip
         fx, fy, z = window
         sc = f"max({w}/iw,{h}/ih)*{z:.4f}"
-        chain = [f"scale=w='ceil(iw*{sc})':h='ceil(ih*{sc})':flags=lanczos:eval=init",
-                 f"crop={w}:{h}:x='(iw-ow)*{fx:.4f}':y='(ih-oh)*{fy:.4f}'", "format=rgba"]
-        if geq:
-            chain.append(geq)
+        geometry = [f"scale=w='ceil(iw*{sc})':h='ceil(ih*{sc})':flags=lanczos:eval=init",
+                    f"crop={w}:{h}:x='(iw-ow)*{fx:.4f}':y='(ih-oh)*{fy:.4f}'"]
+        pad = None
     elif mode == "fill":
-        chain = [f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}",
-                 "format=rgba"]
-        if geq:
-            chain.append(geq)
+        geometry = [f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}"]
+        pad = None
     else:
-        chain = [f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos:force_divisible_by=2",
-                 "format=rgba"]
-        if geq:
-            chain.append(geq)
-        chain.append(f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0")
-    return ",".join(["fps=30"] + chain + ["format=yuva420p"])
+        geometry = [f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos:force_divisible_by=2"]
+        pad = f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+    if not mask:
+        chain = ["fps=30"] + geometry + ["format=rgba"] + ([pad] if pad else []) + ["format=yuva420p"]
+        return ",".join(chain)
+    head = "[0:v]" + ",".join(["fps=30"] + geometry + ["format=rgba"]) + ",split[a][b]"
+    make_mask = (f"[b]trim=end_frame=1,format=yuva444p,geq=lum='0':cb='128':cr='128':a='{mask}',alphaextract,"
+                 "loop=loop=-1:size=1:start=0,setpts=N/30/TB[m]")
+    tail = "[a][m]alphamerge,format=rgba" + (f",{pad}" if pad else "") + ",format=yuva420p[out]"
+    return ";".join([head, make_mask, tail])
+
+
+def is_complex(graph):
+    return graph.startswith("[0:v]")

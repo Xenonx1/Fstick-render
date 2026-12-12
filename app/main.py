@@ -24,6 +24,8 @@ from psycopg.rows import dict_row
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for noisy in ("httpx", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)  # their INFO lines contain the bot token
 log = logging.getLogger("fstik-bot")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -56,7 +58,9 @@ TMP_DIR = Path("/tmp/fstik")
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 pool = ConnectionPool(conninfo=DATABASE_URL, min_size=1, max_size=4,
-                      kwargs={"row_factory": dict_row}, open=False)
+                      kwargs={"row_factory": dict_row, "keepalives": 1, "keepalives_idle": 30,
+                              "keepalives_interval": 10, "keepalives_count": 3},
+                      check=ConnectionPool.check_connection, max_idle=120, max_lifetime=900, open=False)
 app = FastAPI(title="Private Telegram Animated Sticker Bot")
 tg_app: Application | None = None
 bot_username = ""
@@ -659,20 +663,21 @@ async def convert_to_webm(source: Path, output: Path, shape="square", window=Non
     vf = shapes.build_video_filter(shape, window)
     last_error = ""
     for bitrate in ("450k", "320k", "230k", "160k", "110k", "75k"):
+        filt = ["-filter_complex", vf, "-map", "[out]"] if shapes.is_complex(vf) else ["-vf", vf]
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source),
-               "-t", "3", "-an", "-vf", vf, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+               "-t", "3", "-an", *filt, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
                "-b:v", bitrate, "-maxrate", bitrate, "-bufsize", "600k", "-deadline", "good",
                "-cpu-used", "5", "-auto-alt-ref", "0", "-metadata:s:v:0", "alpha_mode=1",
                "-f", "webm", str(output)]
         try:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.PIPE)
-            _, err = await asyncio.wait_for(proc.communicate(), timeout=100)
+            _, err = await asyncio.wait_for(proc.communicate(), timeout=180)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()
-            last_error = "Encoding took too long on the free hosting instance."
-            continue
+            # A lower bitrate would not be faster; stop instead of waiting 100 s per attempt.
+            raise ValueError("Encoding took too long on this server. Try a shorter or smaller clip, or a simpler shape.")
         if proc.returncode == 0 and output.exists():
             size = output.stat().st_size
             if size <= MAX_STICKER_BYTES:
@@ -901,6 +906,18 @@ async def sync_bot_profile(bot):
     log.info("Bot profile synced (name=%r)", BOT_NAME)
 
 
+async def on_error(update, context):
+    log.error("Unhandled error", exc_info=context.error)
+    try:
+        if isinstance(update, Update):
+            if update.callback_query:
+                await update.callback_query.message.reply_text("⚠️ Something went wrong. Please try again.")
+            elif update.effective_message:
+                await update.effective_message.reply_text("⚠️ Something went wrong. Please try again.")
+    except TelegramError:
+        pass
+
+
 async def on_startup():
     global tg_app, bot_username
     pool.open(wait=True)
@@ -913,6 +930,7 @@ async def on_startup():
     bot_username = me.username or ""
     if not bot_username:
         raise RuntimeError("Could not determine bot username.")
+    tg_app.add_error_handler(on_error)
     tg_app.add_handler(CommandHandler("start", start))
     tg_app.add_handler(CommandHandler("help", help_cmd))
     tg_app.add_handler(CommandHandler("cancel", cancel_cmd))
